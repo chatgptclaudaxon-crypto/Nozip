@@ -25,12 +25,12 @@ while True:
         for update in updates:
             msg = update.get("message") or update.get("edited_message") or {}
             doc = msg.get("document") or {}
-            archive = doc.get("file_name","").lower().endswith((".zip",".rar"))
+            archive = doc.get("file_name","").lower().endswith((".zip",".rar",".xls",".xlsx",".xlsm",".xlsb",".xlt",".xltx",".xltm",".xlam",".xla"))
             topic_edit = "forum_topic_edited" in msg
             if msg.get("chat",{}).get("id") == chat_id and (archive or topic_edit):
                 try:
                     api("deleteMessage", chat_id=chat_id, message_id=msg["message_id"])
-                    print("Topic edit notice deleted" if topic_edit else "Archive deleted", flush=True)
+                    print("Topic edit notice deleted" if topic_edit else "Blocked file deleted", flush=True)
                 except urllib.error.HTTPError as e:
                     print("Delete failed:", e.code, flush=True)
             offset = update["update_id"] + 1
