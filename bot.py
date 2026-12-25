@@ -59,6 +59,11 @@ def init_db():
             user_id INTEGER, message_id INTEGER, file_id TEXT, size INTEGER,
             status TEXT DEFAULT 'queued', PRIMARY KEY(user_id,message_id))""")
 
+    with conn() as c:
+        c.execute("""CREATE TABLE IF NOT EXISTS history_jobs(
+            user_id INTEGER, message_id INTEGER, payload TEXT,
+            status TEXT DEFAULT 'queued', PRIMARY KEY(user_id,message_id))""")
+
 def enqueue_pdf(msg):
     d=msg.get("document",{})
     with conn() as c:
@@ -209,12 +214,74 @@ def permitted(uid):
     if configured: return str(uid)==configured
     return api("getChatMember",chat_id=CHAT_ID,user_id=uid).get("status")=="creator"
 
+def parse_history(payload):
+    data=json.loads(payload)
+    if not isinstance(data,list) or not 1<=len(data)<=100:
+        raise ValueError("Expected 1-100 PDF entries")
+    validated=[]
+    for item in data:
+        mid=int(item["id"])
+        if not 0<mid<2147483648: raise ValueError("Invalid message ID")
+        name=str(item["name"]).strip()
+        if not name.lower().endswith(".pdf") or len(name)>300: raise ValueError("Expected PDF file name")
+        evidence=str(item.get("evidence",""))[:4000]
+        validated.append({"id":mid,"name":name,"evidence":evidence})
+    return validated
+
+def import_history(uid, entries):
+    if not permitted(uid):
+        raise PermissionError()
+    counts={"queued":0,"indexed":0,"unreadable":0,"existing":0,"failed":0}
+    for item in entries:
+        mid=item["id"]; forwarded_id=None
+        try:
+            with conn() as c:
+                existing=c.execute("SELECT status FROM pdfs WHERE message_id=?",(mid,)).fetchone()
+            if existing and (existing["status"]!="unreadable" or not item["evidence"]):
+                counts["existing"]+=1;continue
+            fwd=api("forwardMessage",chat_id=uid,from_chat_id=CHAT_ID,message_id=mid,disable_notification=True)
+            forwarded_id=fwd["message_id"]
+            d=fwd.get("document",{})
+            name=d.get("file_name","")
+            if (not name.lower().endswith(".pdf") and d.get("mime_type")!="application/pdf") or norm(name)!=norm(item["name"]):
+                counts["failed"]+=1;continue
+            origin=fwd.get("forward_origin",{})
+            date=origin.get("date",fwd.get("date",0))
+            size=d.get("file_size",0)
+            status="queued";text="";method=""
+            if size>LIMIT:
+                if item["evidence"].strip():
+                    status="indexed";text=item["evidence"];method="Telegram akkaunti orqali titul/nashr sahifasi tekshirilgan"
+                else:
+                    status="unreadable";method="20 MB dan katta; faqat fayl mavjudligi tasdiqlangan"
+            with conn() as c:
+                c.execute("""INSERT OR REPLACE INTO pdfs(message_id,file_id,unique_id,name,size,sent,status,text,method)
+                    VALUES(?,?,?,?,?,?,?,?,?)""",(mid,d["file_id"],d.get("file_unique_id",""),name,size,date,status,text,method))
+            counts[status]+=1
+        except Exception as exc:
+            counts["failed"]+=1;print("History import item failed:",type(exc).__name__,getattr(exc,"code",""),flush=True)
+        finally:
+            if forwarded_id:
+                try: api("deleteMessage",chat_id=uid,message_id=forwarded_id)
+                except Exception: pass
+        time.sleep(.35)
+    print("History import summary",json.dumps(counts),flush=True)
+    reply(uid,f"Tarix importi: {sum(counts.values())} PDF; o‘qishga navbatda: {counts['queued']}; titul sahifasi tasdiqlangan: {counts['indexed']}; katta/o‘qilmagan: {counts['unreadable']}; oldin mavjud: {counts['existing']}; import xatosi: {counts['failed']}. /stats orqali holatni ko‘ring.")
+
 def worker(chat):
     while True:
         try:
             with conn() as c:
                 row=c.execute("SELECT * FROM pdfs WHERE status='queued' ORDER BY message_id LIMIT 1").fetchone()
                 job=c.execute("SELECT * FROM reports WHERE status='queued' ORDER BY message_id LIMIT 1").fetchone()
+                history=c.execute("SELECT * FROM history_jobs WHERE status='queued' ORDER BY message_id LIMIT 1").fetchone()
+            if history:
+                state='done'
+                try: import_history(history['user_id'],parse_history(history['payload']))
+                except Exception as exc:
+                    state='failed';print('History import failed:',type(exc).__name__,flush=True)
+                with conn() as c: c.execute('UPDATE history_jobs SET status=? WHERE user_id=? AND message_id=?',(state,history['user_id'],history['message_id']))
+                continue
             if row:
                 process_pdf(row); continue
             if job:
@@ -245,7 +312,16 @@ def private_message(msg):
         return
     doc=msg.get("document",{})
     if msg.get("text","").startswith("/start"):
-        reply(uid,"Adabiyotlar nazorati. .xlsx ro‘yxatini yuboring: bot guruhda indekslangan PDF fayllarni solishtirib, rangli Excel hisobotini qaytaradi. /stats — indeks holati. Avvalgi PDF fayllarni guruhga qayta yuborish kerak.")
+        reply(uid,"Adabiyotlar nazorati. .xlsx ro‘yxatini yuboring: bot guruhda indekslangan PDF fayllarni solishtirib, rangli Excel hisobotini qaytaradi. /stats — indeks holati. Avvalgi PDF fayllar tarix importi orqali ham kiritiladi.")
+    elif msg.get("text","").startswith("/history "):
+        try:
+            payload=msg["text"].split(" ",1)[1]
+            entries=parse_history(payload)
+            with conn() as c:
+                c.execute("INSERT OR IGNORE INTO history_jobs(user_id,message_id,payload) VALUES(?,?,?)",(uid,msg["message_id"],json.dumps(entries,ensure_ascii=False)))
+            reply(uid,f"Tarixdan {len(entries)} ta PDF import navbatiga qo‘yildi. Faqat shaxsiy chatga yuborilgan vaqtinchalik nusxalar tekshiriladi; guruhga qayta joylanmaydi.")
+        except (ValueError,KeyError,TypeError):
+            reply(uid,"Tarix import ma’lumotlari noto‘g‘ri.")
     elif msg.get("text","").startswith("/stats"):
         with conn() as c: counts=dict(c.execute("SELECT status, COUNT(*) FROM pdfs GROUP BY status").fetchall())
         reply(uid,f"PDF indeks: {sum(counts.values())}; o‘qilgan: {counts.get('indexed',0)}; navbatda: {counts.get('queued',0)}; o‘qilmagan: {counts.get('unreadable',0)}. Faqat bot ko‘rgan PDF fayllar.")
