@@ -1,0 +1,2 @@
+# Nozip
+Zip o'chiruvch
