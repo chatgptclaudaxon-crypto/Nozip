@@ -362,6 +362,24 @@ def worker(chat):
             print("Literature worker error:",type(exc).__name__,flush=True)
         time.sleep(2)
 
+def list_unreadable(uid):
+    with conn() as c:
+        rows=c.execute("SELECT message_id,name,size,method FROM pdfs WHERE status='unreadable' ORDER BY message_id").fetchall()
+    if not rows:
+        reply(uid,"Matni tasdiqlanmagan PDF yo‘q.");return
+    header=f"Matni tasdiqlanmagan PDF: {len(rows)} ta."
+    body=header
+    cid=str(CHAT_ID)
+    for i,r in enumerate(rows,1):
+        link=f"\nhttps://t.me/c/{cid[4:]}/{r['message_id']}" if cid.startswith("-100") else ""
+        size=f" ({r['size']/1048576:.1f} MB)" if r["size"] else ""
+        line=f"\n\n{i}. {r['name']}{size}\n{r['method']}{link}"
+        if len(body)+len(line)>3500:
+            reply(uid,body);body="Davomi:"+line
+        else:
+            body+=line
+    if body: reply(uid,body)
+
 def private_message(msg):
     uid=msg["chat"]["id"]
     if not permitted(uid):
@@ -370,7 +388,7 @@ def private_message(msg):
         return
     doc=msg.get("document",{})
     if msg.get("text","").startswith("/start"):
-        reply(uid,"Adabiyotlar nazorati. .xlsx ro‘yxatini yuboring: bot guruhda indekslangan PDF fayllarni solishtirib, rangli Excel hisobotini qaytaradi. /stats — indeks holati. Eski PDF: bir martalik offline indeks fayli orqali import qilinadi.")
+        reply(uid,"Adabiyotlar nazorati. .xlsx ro‘yxatini yuboring: bot guruhda indekslangan PDF fayllarni solishtirib, rangli Excel hisobotini qaytaradi. /stats — indeks holati. /unreadable — matni tasdiqlanmagan PDFlar. Eski PDF: bir martalik offline indeks fayli orqali import qilinadi.")
     elif msg.get("text","").startswith("/history"):
         reply(uid,"Tarix importi offline rejimda. Railway PDF yuklamaydi. Tayyor .literature.json.gz indeks faylini yuboring.")
     elif doc.get("file_name","").lower().endswith(MANIFEST_SUFFIX):
@@ -385,6 +403,8 @@ def private_message(msg):
         except Exception as exc:
             print("Offline manifest rejected:",type(exc).__name__,flush=True)
             reply(uid,"Tarix indeksi qabul qilinmadi. Guruh va formatni tekshiring.")
+    elif msg.get("text","").split(maxsplit=1)[0:1] == ["/unreadable"]:
+        list_unreadable(uid)
     elif msg.get("text","").startswith("/stats"):
         with conn() as c: counts=dict(c.execute("SELECT status, COUNT(*) FROM pdfs GROUP BY status").fetchall())
         reply(uid,f"PDF indeks: {sum(counts.values())}; o‘qilgan: {counts.get('indexed',0)}; navbatda: {counts.get('queued',0)}; o‘qilmagan: {counts.get('unreadable',0)}. Faqat bot ko‘rgan PDF fayllar.")
