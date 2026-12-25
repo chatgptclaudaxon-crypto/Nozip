@@ -1,4 +1,4 @@
-import os, json, time, urllib.request, urllib.error, sqlite3, threading, io, re, unicodedata, uuid, zipfile
+import gzip, sys, os, json, time, urllib.request, urllib.error, sqlite3, threading, io, re, unicodedata, uuid, zipfile
 from difflib import SequenceMatcher
 from datetime import datetime, timezone
 from pathlib import Path
@@ -6,14 +6,17 @@ import fitz
 import openpyxl
 from openpyxl.styles import PatternFill, Font, Alignment
 
-TOKEN = os.environ["BOT_TOKEN"]
-CHAT_ID = int(os.environ["ALLOWED_CHAT_ID"])
+TOKEN = os.getenv("BOT_TOKEN", "")
+CHAT_ID = int(os.getenv("ALLOWED_CHAT_ID", "0"))
 BASE = "https://api.telegram.org/bot" + TOKEN + "/"
 DATA = Path(os.getenv("RAILWAY_VOLUME_MOUNT_PATH", "/data"))
 DB = DATA / "literature.sqlite3"
 BLOCKED = (".zip",".rar",".xls",".xlsx",".xlsm",".xlsb",".xlt",".xltx",".xltm",".xlam",".xla")
 LIMIT = 20 * 1024 * 1024
 MAX_PAGES = 5
+MANIFEST_LIMIT = 1024 * 1024
+MANIFEST_RAW_LIMIT = 16 * 1024 * 1024
+MANIFEST_SUFFIX = ".literature.json.gz"
 
 def api(method, **data):
     req = urllib.request.Request(BASE + method, json.dumps(data).encode(), {"Content-Type":"application/json"})
@@ -214,59 +217,122 @@ def permitted(uid):
     if configured: return str(uid)==configured
     return api("getChatMember",chat_id=CHAT_ID,user_id=uid).get("status")=="creator"
 
-def parse_history(payload):
-    data=json.loads(payload)
-    if not isinstance(data,list) or not 1<=len(data)<=100:
-        raise ValueError("Expected 1-100 PDF entries")
-    validated=[]
-    for item in data:
-        mid=int(item["id"])
-        if not 0<mid<2147483648: raise ValueError("Invalid message ID")
-        name=str(item["name"]).strip()
-        if not name.lower().endswith(".pdf") or len(name)>300: raise ValueError("Expected PDF file name")
-        evidence=str(item.get("evidence",""))[:4000]
-        validated.append({"id":mid,"name":name,"evidence":evidence})
-    return validated
+def read_manifest(raw):
+    if len(raw)>MANIFEST_LIMIT:
+        raise ValueError("Manifest too large")
+    with gzip.GzipFile(fileobj=io.BytesIO(raw)) as f:
+        decoded=f.read(MANIFEST_RAW_LIMIT+1)
+    if len(decoded)>MANIFEST_RAW_LIMIT: raise ValueError("Manifest decompressed limit")
+    data=json.loads(decoded)
+    if data.get("format")!="nozip-history-v1" or int(data["chat_id"])!=CHAT_ID:
+        raise ValueError("Incorrect group or format")
+    entries=data["pdfs"]
+    if not isinstance(entries,list) or not 1<=len(entries)<=500:
+        raise ValueError("Invalid entry count")
+    seen=set()
+    for x in entries:
+        mid=x["id"]
+        if type(mid)!=int or not 0<mid<2147483648 or mid in seen:
+            raise ValueError("Invalid or duplicate message ID")
+        seen.add(mid)
+        name=x["name"]
+        evidence=x["text"]
+        if not isinstance(name,str) or not name.lower().endswith(".pdf") or len(name)>300:
+            raise ValueError("Invalid PDF name")
+        if not isinstance(evidence,str) or len(evidence)>61000:
+            raise ValueError("Invalid text")
+        if type(x.get("size",0))!=int or x.get("size",0)<0:
+            raise ValueError("Invalid size")
+        if type(x.get("sent",0))!=int or x.get("sent",0)<0:
+            raise ValueError("Invalid date")
+    return entries
 
-def import_history(uid, entries):
-    if not permitted(uid):
-        raise PermissionError()
-    counts={"queued":0,"indexed":0,"unreadable":0,"existing":0,"failed":0}
-    for item in entries:
-        mid=item["id"]; forwarded_id=None
-        try:
-            with conn() as c:
-                existing=c.execute("SELECT status FROM pdfs WHERE message_id=?",(mid,)).fetchone()
-            if existing and (existing["status"]!="unreadable" or not item["evidence"]):
-                counts["existing"]+=1;continue
-            fwd=api("forwardMessage",chat_id=uid,from_chat_id=CHAT_ID,message_id=mid,disable_notification=True)
-            forwarded_id=fwd["message_id"]
-            d=fwd.get("document",{})
-            name=d.get("file_name","")
-            if (not name.lower().endswith(".pdf") and d.get("mime_type")!="application/pdf") or norm(name)!=norm(item["name"]):
-                counts["failed"]+=1;continue
-            origin=fwd.get("forward_origin",{})
-            date=origin.get("date",fwd.get("date",0))
-            size=d.get("file_size",0)
-            status="queued";text="";method=""
-            if size>LIMIT:
-                if item["evidence"].strip():
-                    status="indexed";text=item["evidence"];method="Telegram akkaunti orqali titul/nashr sahifasi tekshirilgan"
-                else:
-                    status="unreadable";method="20 MB dan katta; faqat fayl mavjudligi tasdiqlangan"
-            with conn() as c:
-                c.execute("""INSERT OR REPLACE INTO pdfs(message_id,file_id,unique_id,name,size,sent,status,text,method)
-                    VALUES(?,?,?,?,?,?,?,?,?)""",(mid,d["file_id"],d.get("file_unique_id",""),name,size,date,status,text,method))
+def import_manifest(raw):
+    entries=read_manifest(raw)
+    counts={"indexed":0,"unreadable":0,"existing":0}
+    with conn() as c:
+        for x in entries:
+            old=c.execute("SELECT * FROM pdfs WHERE message_id=?",(x["id"],)).fetchone()
+            evidence=x["text"].strip()
+            status="indexed" if len(re.findall(r"\w",evidence))>=40 else "unreadable"
+            if old and norm(old["name"])!=norm(x["name"]):
+                raise ValueError("Existing message name differs")
+            if old and (old["status"]=="indexed" or status!="indexed"):
+                counts["existing"]+=1
+                continue
+            method="Offline PDF titul/matn importi" if status=="indexed" else "Offline eksport: matn tasdiqlanmagan"
+            if old:
+                # Preserve Telegram identifiers acquired by the live bot.
+                c.execute("UPDATE pdfs SET status=?,text=?,method=? WHERE message_id=?",
+                          (status,evidence,method,x["id"]))
+            else:
+                c.execute("""INSERT INTO pdfs(message_id,file_id,unique_id,name,size,sent,status,text,method)
+                    VALUES(?,?,?,?,?,?,?,?,?)""",(x["id"],"","",x["name"],x.get("size",0),x.get("sent",0),status,evidence,method))
             counts[status]+=1
-        except Exception as exc:
-            counts["failed"]+=1;print("History import item failed:",type(exc).__name__,getattr(exc,"code",""),flush=True)
-        finally:
-            if forwarded_id:
-                try: api("deleteMessage",chat_id=uid,message_id=forwarded_id)
-                except Exception: pass
-        time.sleep(.35)
-    print("History import summary",json.dumps(counts),flush=True)
-    reply(uid,f"Tarix importi: {sum(counts.values())} PDF; o‘qishga navbatda: {counts['queued']}; titul sahifasi tasdiqlangan: {counts['indexed']}; katta/o‘qilmagan: {counts['unreadable']}; oldin mavjud: {counts['existing']}; import xatosi: {counts['failed']}. /stats orqali holatni ko‘ring.")
+    return counts
+
+def prepare_history(export_path):
+    # Telegram Desktop: Export chat history -> JSON and Files.
+    # This mode uses only local files, no bot token, network or Railway.
+    export_path=Path(export_path).resolve()
+    root=export_path.parent
+    export=json.loads(export_path.read_text(encoding="utf-8-sig"))
+    if not isinstance(export.get("messages"),list):
+        raise ValueError("Export one group, not all Telegram account data")
+    if export.get("type") not in ("private_supergroup","public_supergroup","private_channel","public_channel"):
+        raise ValueError("Expected a supergroup export")
+    cid=int(export["id"])
+    cid=cid if cid<0 else int("-100"+str(cid))
+    entries=[]
+    seen=set()
+    for msg in export["messages"]:
+        name=str(msg.get("file_name") or Path(str(msg.get("file",""))).name)
+        if not name.lower().endswith(".pdf"):
+            continue
+        mid=int(msg["id"])
+        if mid in seen: continue
+        seen.add(mid)
+        path=(root/str(msg.get("file",""))).resolve()
+        evidence=""
+        size=int(msg.get("file_size") or 0)
+        if path.is_relative_to(root) and path.is_file():
+            size=path.stat().st_size
+            try:
+                with fitz.open(path) as pdf:
+                    if not pdf.needs_pass:
+                        pages=[]
+                        for idx in range(min(len(pdf),MAX_PAGES)):
+                            page=pdf[idx]
+                            txt=page.get_text()
+                            if len(re.findall(r"\w",txt))<80:
+                                try:
+                                    ocr=page.get_text(textpage=page.get_textpage_ocr(language="uzb+rus+eng",dpi=150,full=True))
+                                    if len(ocr)>len(txt): txt=ocr
+                                except Exception: pass
+                            if txt.strip(): pages.append(txt[:12000])
+                        evidence="\n".join(pages)
+            except Exception: pass
+        entries.append({"id":mid,"name":name,"text":evidence,"size":size,"sent":int(msg.get("date_unixtime") or 0)})
+    if not entries:
+        raise ValueError("No PDF entries in group export")
+    batch=[];part=0
+    def encode(items):
+        return gzip.compress(json.dumps({"format":"nozip-history-v1","chat_id":cid,"pdfs":items},ensure_ascii=False,separators=(",",":")).encode("utf-8"),mtime=0)
+    def emit(items):
+        nonlocal part
+        part+=1
+        raw=encode(items)
+        if len(raw)>MANIFEST_LIMIT: raise ValueError("Manifest part too large")
+        out=root/f"history-{part:03d}{MANIFEST_SUFFIX}"
+        out.write_bytes(raw)
+        print(out.name,len(items),"PDF records",len(raw),"bytes")
+    for item in entries:
+        candidate=batch+[item]
+        if batch and (len(candidate)>200 or len(encode(candidate))>MANIFEST_LIMIT):
+            emit(batch);batch=[]
+        batch.append(item)
+    if batch: emit(batch)
+    print("Prepared",len(entries),"PDF records; PDFs were not uploaded.")
 
 def worker(chat):
     while True:
@@ -274,14 +340,6 @@ def worker(chat):
             with conn() as c:
                 row=c.execute("SELECT * FROM pdfs WHERE status='queued' ORDER BY message_id LIMIT 1").fetchone()
                 job=c.execute("SELECT * FROM reports WHERE status='queued' ORDER BY message_id LIMIT 1").fetchone()
-                history=c.execute("SELECT * FROM history_jobs WHERE status='queued' ORDER BY message_id LIMIT 1").fetchone()
-            if history:
-                state='done'
-                try: import_history(history['user_id'],parse_history(history['payload']))
-                except Exception as exc:
-                    state='failed';print('History import failed:',type(exc).__name__,flush=True)
-                with conn() as c: c.execute('UPDATE history_jobs SET status=? WHERE user_id=? AND message_id=?',(state,history['user_id'],history['message_id']))
-                continue
             if row:
                 process_pdf(row); continue
             if job:
@@ -312,16 +370,21 @@ def private_message(msg):
         return
     doc=msg.get("document",{})
     if msg.get("text","").startswith("/start"):
-        reply(uid,"Adabiyotlar nazorati. .xlsx ro‘yxatini yuboring: bot guruhda indekslangan PDF fayllarni solishtirib, rangli Excel hisobotini qaytaradi. /stats — indeks holati. Avvalgi PDF fayllar tarix importi orqali ham kiritiladi.")
-    elif msg.get("text","").startswith("/history "):
+        reply(uid,"Adabiyotlar nazorati. .xlsx ro‘yxatini yuboring: bot guruhda indekslangan PDF fayllarni solishtirib, rangli Excel hisobotini qaytaradi. /stats — indeks holati. Eski PDF: bir martalik offline indeks fayli orqali import qilinadi.")
+    elif msg.get("text","").startswith("/history"):
+        reply(uid,"Tarix importi offline rejimda. Railway PDF yuklamaydi. Tayyor .literature.json.gz indeks faylini yuboring.")
+    elif doc.get("file_name","").lower().endswith(MANIFEST_SUFFIX):
+        size=doc.get("file_size",0)
+        if not 0<size<=MANIFEST_LIMIT:
+            reply(uid,"Tarix indeksi hajmi 1 MB dan oshmasligi kerak.");return
         try:
-            payload=msg["text"].split(" ",1)[1]
-            entries=parse_history(payload)
-            with conn() as c:
-                c.execute("INSERT OR IGNORE INTO history_jobs(user_id,message_id,payload) VALUES(?,?,?)",(uid,msg["message_id"],json.dumps(entries,ensure_ascii=False)))
-            reply(uid,f"Tarixdan {len(entries)} ta PDF import navbatiga qo‘yildi. Faqat shaxsiy chatga yuborilgan vaqtinchalik nusxalar tekshiriladi; guruhga qayta joylanmaydi.")
-        except (ValueError,KeyError,TypeError):
-            reply(uid,"Tarix import ma’lumotlari noto‘g‘ri.")
+            raw=download(doc["file_id"],size)
+            counts=import_manifest(raw)
+            reply(uid,f"Offline tarix importi: {sum(counts.values())}; o‘qilgan: {counts['indexed']}; matni tasdiqlanmagan: {counts['unreadable']}; oldin mavjud: {counts['existing']}. PDF fayllar Railway orqali yuklanmadi.")
+            print("Offline manifest imported",len(raw),"bytes",json.dumps(counts),flush=True)
+        except Exception as exc:
+            print("Offline manifest rejected:",type(exc).__name__,flush=True)
+            reply(uid,"Tarix indeksi qabul qilinmadi. Guruh va formatni tekshiring.")
     elif msg.get("text","").startswith("/stats"):
         with conn() as c: counts=dict(c.execute("SELECT status, COUNT(*) FROM pdfs GROUP BY status").fetchall())
         reply(uid,f"PDF indeks: {sum(counts.values())}; o‘qilgan: {counts.get('indexed',0)}; navbatda: {counts.get('queued',0)}; o‘qilmagan: {counts.get('unreadable',0)}. Faqat bot ko‘rgan PDF fayllar.")
@@ -334,6 +397,7 @@ def private_message(msg):
         reply(uid,"Adabiyotlar ro‘yxatini .xlsx formatida yuboring. PDF fayllar guruhdan indekslanadi.")
 
 def main():
+    if not TOKEN or not CHAT_ID: raise SystemExit("Bot configuration missing")
     me=api("getMe")
     expected=os.getenv("EXPECTED_BOT_USERNAME","").lstrip("@")
     if expected and me["username"].lower()!=expected.lower(): raise SystemExit("Unexpected bot identity")
@@ -377,4 +441,7 @@ def main():
             print("Polling error:",type(e).__name__,flush=True);last_health=0;time.sleep(5)
 
 if __name__=="__main__":
-    main()
+    if len(sys.argv)==3 and sys.argv[1]=="--prepare-history":
+        prepare_history(sys.argv[2])
+    else:
+        main()
