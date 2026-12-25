@@ -19,9 +19,13 @@ if member["status"] != "creator" and not member.get("can_delete_messages"):
     raise SystemExit("Bot needs delete messages permission")
 print("Moderator ready", flush=True)
 offset = 0
+last_health = 0
 while True:
     try:
         updates = api("getUpdates", offset=offset, timeout=45, allowed_updates=["message","edited_message"])
+        if time.monotonic() - last_health >= 300 or not last_health:
+            print("Telegram polling healthy", flush=True)
+            last_health = time.monotonic()
         for update in updates:
             msg = update.get("message") or update.get("edited_message") or {}
             doc = msg.get("document") or {}
@@ -35,6 +39,11 @@ while True:
                 except urllib.error.HTTPError as e:
                     print("Delete failed:", e.code, flush=True)
             offset = update["update_id"] + 1
+    except urllib.error.HTTPError as e:
+        print("Telegram polling HTTP error:", e.code, flush=True)
+        last_health = 0
+        time.sleep(10 if e.code in (409, 429) else 5)
     except Exception as e:
         print("Polling error:", type(e).__name__, flush=True)
+        last_health = 0
         time.sleep(5)
